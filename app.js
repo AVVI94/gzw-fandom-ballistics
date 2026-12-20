@@ -9,6 +9,7 @@ const imageCache = 'gzw-ballistics-images-v1';
 const ttl = 7 * 86400000;
 const imageJobs = new Map();
 const imageNames = new Map();
+const penetrationColors = new WeakMap();
 async function getImage(name) {
   const key = new URL('./image-cache/' + encodeURIComponent(name), location.href).href;
   const cache = await (globalThis.caches?.open(imageCache) ?? Promise.resolve(null)).catch(() => null);
@@ -42,7 +43,7 @@ const observer = new IntersectionObserver(entries => {
     imageJobs.get(name).then(url => {
       if (!img.isConnected) return;
       if (url) img.src = url;
-      else img.replaceWith(document.createTextNode('—'));
+      else img.removeAttribute('src');
     });
   }
 }, {rootMargin:'150px'});
@@ -51,8 +52,8 @@ function appendPreview(cell, row) {
   const img = document.createElement('img');
   img.alt = row[1]; img.className = 'preview';
   img.dataset.imageName = name;
-  img.onerror = () => img.replaceWith(document.createTextNode('—'));
-  cell.className = 'preview-cell'; cell.append(img); observer.observe(img);
+  img.onerror = () => img.removeAttribute('src');
+  cell.className = 'preview-cell'; const frame = document.createElement('div'); frame.className = 'preview-frame'; frame.append(img); cell.append(frame); observer.observe(img);
 }
 function resizeTable() {
   const size = Number($('size').value);
@@ -68,22 +69,65 @@ try { const saved = localStorage.getItem('gzw-table-size'); if (saved !== null) 
 $('size').oninput = resizeTable; resizeTable();
 
 function expand(table) {
-  const grid = [];
+  const grid = [], colors = [];
   [...table.rows].forEach((row, i) => {
     grid[i] ??= [];
     let j = 0;
     for (const cell of row.cells) {
       while (grid[i][j] !== undefined) j++;
       for (let r = i; r < i + cell.rowSpan; r++) {
-        grid[r] ??= [];
-        for (let c = j; c < j + cell.colSpan; c++) grid[r][c] = cell.textContent.trim().replace(/\s+/g,' ');
+        grid[r] ??= []; colors[r] ??= [];
+        for (let c = j; c < j + cell.colSpan; c++) { grid[r][c] = cell.textContent.trim().replace(/\s+/g,' '); colors[r][c] = cell.style.backgroundColor || cell.getAttribute('bgcolor') || cell.style.background || ''; }
       }
       j += cell.colSpan;
     }
   });
+  grid.forEach((row, i) => penetrationColors.set(row, colors[i]));
   return grid;
 }
+const columnStorageKey = 'gzw-hidden-columns';
+let hiddenColumns = new Set();
+try {
+  const saved = JSON.parse(localStorage.getItem(columnStorageKey) || '[]');
+  if (Array.isArray(saved)) hiddenColumns = new Set(saved);
+} catch {}
+const columnKey = i => i === -1 ? 'preview' : 'data:' + headers[i] + ':' + headers.slice(0,i).filter(h => h === headers[i]).length;
+function visibleColumns() {
+  return [-1, ...headers.keys()].filter(i => !hiddenColumns.has(columnKey(i)));
+}
+function updateColumnOptions() {
+  const options = $('column-options');
+  options.replaceChildren();
+  const visible = visibleColumns();
+  for (const i of [-1, ...headers.keys()]) {
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = visible.includes(i);
+    input.disabled = input.checked && visible.length === 1;
+    input.onchange = () => {
+      if (input.checked) hiddenColumns.delete(columnKey(i));
+      else hiddenColumns.add(columnKey(i));
+      applyColumns();
+    };
+    label.append(input, i === -1 ? 'Preview' : headers[i]);
+    options.append(label);
+  }
+}
+function applyColumns() {
+  const visible = visibleColumns();
+  if (!visible.length) hiddenColumns.delete(columnKey(1));
+  if (!visibleColumns().includes(sort)) {
+    sort = visibleColumns().find(i => i >= 0) ?? 0;
+    direction = 1;
+  }
+  try { localStorage.setItem(columnStorageKey, JSON.stringify([...hiddenColumns])); } catch {}
+  updateColumnOptions();
+  render();
+}
+$('show-all').onclick = () => { hiddenColumns.clear(); applyColumns(); };
 function render() {
+  const visible = visibleColumns();
   const query = $('search').value.toLowerCase();
   const category = $('category').value;
   const grouped = $('group').checked;
@@ -98,9 +142,11 @@ function render() {
   observer.disconnect();
   $('head').replaceChildren(); $('body').replaceChildren();
   const hr = $('head').insertRow();
-  const previewHeader = document.createElement('th'); previewHeader.textContent = 'Preview'; previewHeader.scope = 'col'; hr.append(previewHeader);
+  const previewHeader = document.createElement('th'); previewHeader.textContent = 'Preview'; previewHeader.scope = 'col'; if (visible.includes(-1)) hr.append(previewHeader);
   headers.forEach((h,i) => {
+    if (!visible.includes(i)) return;
     const th = document.createElement('th'); const button = document.createElement('button');
+    if (i < 2) th.classList.add('text-column');
     th.scope = 'col'; th.setAttribute('aria-sort', i === sort ? (direction === 1 ? 'ascending':'descending') : 'none');
     button.textContent = h + (i === sort ? (direction === 1 ? ' ↑':' ↓') : '');
     button.onclick = () => { direction = sort === i ? -direction : 1; sort = i; render(); };
@@ -108,10 +154,10 @@ function render() {
   });
   let previous;
   for (const row of filtered) {
-    if (grouped && previous !== row[0]) { const c = $('body').insertRow().insertCell(); c.colSpan = headers.length + 1; c.className = 'group'; c.textContent = row[0]; previous = row[0]; }
+    if (grouped && previous !== row[0]) { const c = $('body').insertRow().insertCell(); c.colSpan = visible.length; c.className = 'group'; c.textContent = row[0]; previous = row[0]; }
     const tr = $('body').insertRow();
-    appendPreview(tr.insertCell(), row);
-    row.forEach((value,i) => { const td = tr.insertCell(); td.textContent = value || '—'; if(i >= 5 && /^[012]$/.test(value)) td.className = 'rating-'+value; });
+    if (visible.includes(-1)) appendPreview(tr.insertCell(), row);
+    row.forEach((value,i) => { if (!visible.includes(i)) return; const td = tr.insertCell(); if (i < 2) td.classList.add('text-column'); td.textContent = value || '—'; if (i >= 5) { const rating = value.trim(); const color = penetrationColors.get(row)?.[i]; if (/^[012]$/.test(rating)) td.classList.add('rating-'+rating); else if (color && CSS.supports('background-color', color)) { td.style.backgroundColor = color; td.style.color = '#fff'; } } });
   }
   $('status').textContent = `${filtered.length} / ${rows.length} entries`;
 }
@@ -143,7 +189,7 @@ async function load() {
     $('category').replaceChildren(new Option('All',''));
     [...new Set(rows.map(r => r[0]))].sort(collator.compare).forEach(v => $('category').add(new Option(v,v)));
     $('category').value = [...$('category').options].some(o => o.value === selected) ? selected : '';
-    render();
+    applyColumns();
   } catch(e) { $('status').textContent = `Unable to load live data: ${e.message}. Try refreshing or visit the source.`; }
   finally { $('refresh').disabled = false; }
 }
