@@ -7,6 +7,7 @@ const collator = new Intl.Collator('en', {numeric:true, sensitivity:'base'});
 const wiki = 'https://gray-zone-warfare.fandom.com';
 const imageCache = 'gzw-ballistics-images-v1';
 const ttl = 7 * 86400000;
+const missingTtl = 86400000;
 const imageJobs = new Map();
 const imageNames = new Map();
 const penetrationColors = new WeakMap();
@@ -14,18 +15,33 @@ async function getImage(name) {
   const key = new URL('./image-cache/' + encodeURIComponent(name), location.href).href;
   const cache = await (globalThis.caches?.open(imageCache) ?? Promise.resolve(null)).catch(() => null);
   const hit = await cache?.match(key).catch(() => null);
-  if (hit && Date.now() - Number(hit.headers.get('x-cached-at')) < ttl) {
-    return URL.createObjectURL(await hit.blob());
+  if (hit) {
+    const missing = hit.headers.get('x-image-missing') === '1';
+    const age = Date.now() - Number(hit.headers.get('x-cached-at'));
+    if (age < (missing ? missingTtl : ttl)) {
+      return missing ? null : URL.createObjectURL(await hit.blob());
+    }
+    await cache.delete(key).catch(() => {});
+  }
+  async function rememberMissing() {
+    await cache?.put(key, new Response(null, {status: 404, headers: {
+      'x-image-missing': '1', 'x-cached-at': String(Date.now())
+    }})).catch(() => {});
+    return null;
   }
   const params = new URLSearchParams({action:'query', titles:'File:'+name+'_inspect.png', prop:'imageinfo', iiprop:'url', iiurlwidth:'320', format:'json', origin:'*', redirects:'1'});
   const response = await fetch(wiki+'/api.php?'+params, {credentials:'omit'});
   if (!response.ok) throw new Error('Image lookup failed');
   const data = await response.json();
-  const info = Object.values(data.query?.pages ?? {})[0]?.imageinfo?.[0];
+  if (data.error) throw new Error(data.error.info || 'Image lookup failed');
+  const page = Object.values(data.query?.pages ?? {})[0];
+  if (page && Object.hasOwn(page, 'missing')) return rememberMissing();
+  const info = page?.imageinfo?.[0];
   const url = info?.thumburl || info?.url;
-  if (!url || new URL(url).protocol !== 'https:') return null;
+  if (!url || new URL(url).protocol !== 'https:') throw new Error('Image URL unavailable');
   try {
     const response = await fetch(url, {credentials:'omit'});
+    if (response.status === 404) return rememberMissing();
     if (!response.ok) throw new Error('Image download failed');
     const blob = await response.blob();
     if (!blob.type.startsWith('image/')) throw new Error('Invalid image');
@@ -39,8 +55,16 @@ const observer = new IntersectionObserver(entries => {
     const img = entry.target;
     observer.unobserve(img);
     const name = img.dataset.imageName;
-    if (!imageJobs.has(name)) imageJobs.set(name, getImage(name).catch(() => { imageJobs.delete(name); return null; }));
-    imageJobs.get(name).then(url => {
+    let job = imageJobs.get(name);
+    if (!job || Date.now() >= job.expires) {
+      job = {expires: Infinity, promise: null};
+      job.promise = getImage(name).then(url => {
+        job.expires = Date.now() + (url ? ttl : missingTtl);
+        return url;
+      }).catch(() => { imageJobs.delete(name); return null; });
+      imageJobs.set(name, job);
+    }
+    job.promise.then(url => {
       if (!img.isConnected) return;
       if (url) img.src = url;
       else img.removeAttribute('src');
@@ -194,3 +218,11 @@ async function load() {
   finally { $('refresh').disabled = false; }
 }
 $('search').oninput = render; $('category').onchange = render; $('group').onchange = render; $('refresh').onclick = load; load();
+
+document.addEventListener('keydown', event => {
+    if (event.key !== '/' || event.ctrlKey || event.altKey || event.metaKey || event.isComposing || event.defaultPrevented || event.target.closest?.('input, textarea, select, [contenteditable]')) return;
+    event.preventDefault();
+    const search = $('search');
+    search.focus();
+    search.select();
+});
